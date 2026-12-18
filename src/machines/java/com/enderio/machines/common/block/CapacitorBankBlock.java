@@ -53,7 +53,22 @@ public class CapacitorBankBlock extends MachineBlock implements IAdvancedTooltip
     @Override
     protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> builder) {
     }
-
+    @Override
+    public void playerWillDestroy(Level level, BlockPos pos, BlockState state, Player player) {
+        if (!level.isClientSide && level.getBlockEntity(pos) instanceof CapacitorBankBlockEntity bank) {
+            if (player.getAbilities().instabuild) bank.removeNode();
+            else bank.prepareDropEnergy();
+        }
+        super.playerWillDestroy(level, pos, state, player);
+    }
+    @Override
+    public void onRemove(BlockState state, Level level, BlockPos pos, BlockState newState, boolean movedByPiston) {
+        if (!state.is(newState.getBlock()) && level.getBlockEntity(pos) instanceof CapacitorBankBlockEntity bank) {
+            if (newState.getBlock() instanceof CapacitorBankBlock) bank.removeNodeForReplacement();
+            else bank.removeNode();
+        }
+        super.onRemove(state, level, pos, newState, movedByPiston);
+    }
     @Override
     public void setPlacedBy(Level pLevel, BlockPos pPos, BlockState pState, @Nullable LivingEntity pPlacer, ItemStack pStack) {
         super.setPlacedBy(pLevel, pPos, pState, pPlacer, pStack);

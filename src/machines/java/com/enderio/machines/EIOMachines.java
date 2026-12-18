@@ -66,6 +66,7 @@ public class EIOMachines {
         MachineBlockEntities.register();
         MachineMenus.register();
         MachinePackets.register();
+        MinecraftForge.EVENT_BUS.addListener(com.enderio.machines.common.blockentity.capacitorbank.CapacitorBankSavedData::onLevelTick);
 
         MachineLang.register();
         MachineRecipes.register();

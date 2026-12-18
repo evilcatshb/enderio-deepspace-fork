@@ -63,6 +63,11 @@ public class ListNetworkDataSlot<T, V extends Tag> extends NetworkDataSlot<List<
         List<T> list = new ArrayList<>();
         try {
             int size = buf.readInt();
+            // Bound packet-controlled allocation by the bytes actually present, not an arbitrary 4096-node limit.
+            if (size < 0 || size > buf.readableBytes()) {
+                throw new IllegalStateException("Invalid list size " + size + " for " + buf.readableBytes() + " readable bytes");
+            }
+            list = new ArrayList<>(size);
             for (int i = 0; i < size; i++) {
                 list.add(fromBuffer.apply(buf));
             }

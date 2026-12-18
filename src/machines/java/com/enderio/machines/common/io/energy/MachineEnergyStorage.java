@@ -92,6 +92,11 @@ public class MachineEnergyStorage implements IMachineEnergyStorage, IEnderCapabi
         return energyBefore - getEnergyStored();
     }
 
+    /** Direction-aware extraction hook for shared network-backed storages. */
+    @Override
+    public int takeEnergy(int energy, @Nullable Direction side) {
+        return takeEnergy(energy);
+    }
     @Override
     public int consumeEnergy(int energy, boolean simulate) {
         // Cap rate

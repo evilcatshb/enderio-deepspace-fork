@@ -1,33 +1,32 @@
 package com.enderio.machines.common.blockentity.capacitorbank;
 
 import com.enderio.api.capacitor.FixedScalable;
+import com.enderio.api.io.IIOConfig;
 import com.enderio.api.io.energy.EnergyIOMode;
+import com.enderio.api.misc.RedstoneControl;
 import com.enderio.base.common.tag.EIOTags;
-import com.enderio.core.common.network.slot.ListNetworkDataSlot;
-import com.enderio.core.common.network.slot.LongNetworkDataSlot;
+import com.enderio.core.common.network.CoreNetwork;
 import com.enderio.core.common.network.slot.NBTSerializingNetworkDataSlot;
 import com.enderio.core.common.network.slot.NetworkDataSlot;
+import com.enderio.core.common.network.slot.UUIDNetworkDataSlot;
 import com.enderio.machines.common.MachineNBTKeys;
 import com.enderio.machines.common.blockentity.base.MultiConfigurable;
 import com.enderio.machines.common.blockentity.base.PoweredMachineBlockEntity;
 import com.enderio.machines.common.blockentity.multienergy.ICapacityTier;
-import com.enderio.machines.common.blockentity.multienergy.MultiEnergyNode;
-import com.enderio.machines.common.blockentity.multienergy.MultiEnergyStorageWrapper;
-import com.enderio.machines.common.blockentity.sync.LargeMachineEnergyDataSlot;
 import com.enderio.machines.common.io.energy.ILargeMachineEnergyStorage;
 import com.enderio.machines.common.io.energy.IMachineEnergyStorage;
 import com.enderio.machines.common.io.energy.MachineEnergyStorage;
+import com.enderio.machines.common.item.CapacitorBankItemEnergyNbt;
 import com.enderio.machines.common.menu.CapacitorBankMenu;
-import dev.gigaherz.graph3.Graph;
-import dev.gigaherz.graph3.GraphObject;
-import dev.gigaherz.graph3.Mergeable;
 import net.minecraft.Util;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.level.block.Block;
@@ -36,22 +35,28 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
+import net.minecraftforge.energy.IEnergyStorage;
 
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.Optional;
 
 public class CapacitorBankBlockEntity extends PoweredMachineBlockEntity implements MultiConfigurable {
 
     public final ICapacityTier tier;
 
-    private final MultiEnergyNode node;
+    private CapacitorBankNode node;
+    private long pendingDropEnergy = -1;
+    private boolean pendingDropEnergyConsumed;
+    private long legacyEnergy;
+    private long legacyPendingEnergy;
+    private boolean legacyItemEnergyPayload;
 
-    private long addedEnergy = 0;
-    private long removedEnergy = 0;
     public static final int AVERAGE_IO_OVER_X_TICKS = 10;
-    private final List<BlockPos> clientConfigurables = new ArrayList<>();
+    private UUID clientNetworkId = new UUID(0, 0);
 
     private static final String DISPLAY_MODES = "displaymodes";
 
@@ -67,10 +72,7 @@ public class CapacitorBankBlockEntity extends PoweredMachineBlockEntity implemen
     public CapacitorBankBlockEntity(BlockEntityType<?> type, BlockPos worldPosition, BlockState blockState, ICapacityTier tier) {
         super(EnergyIOMode.Both, new FixedScalable(tier::getStorageCapacity), new FixedScalable(tier::getStorageCapacity), type, worldPosition, blockState);
         this.tier = tier;
-        this.node = new MultiEnergyNode(() -> energyStorage, () -> (MultiEnergyStorageWrapper) getExposedEnergyStorage(), worldPosition);
-        addDataSlot(new LongNetworkDataSlot(() -> addedEnergy, syncAddedEnergy -> addedEnergy = syncAddedEnergy));
-        addDataSlot(new LongNetworkDataSlot(() -> removedEnergy, syncRemovedEnergy-> removedEnergy = syncRemovedEnergy));
-        addDataSlot(new ConfigurablesDataSlot());
+        this.node = new CapacitorBankNode(this);
         addDataSlot(new NBTSerializingNetworkDataSlot<>(() -> displayModes, modes -> saveDisplayModes(), (modes, nbt) -> loadDisplayModes(nbt), (modes, friendlyByteBuf) -> friendlyByteBuf.writeNbt(saveDisplayModes()), friendlyByteBuf -> {
             CompoundTag tag = friendlyByteBuf.readNbt();
             loadDisplayModes(tag);
@@ -80,9 +82,45 @@ public class CapacitorBankBlockEntity extends PoweredMachineBlockEntity implemen
 
     @Override
     public NetworkDataSlot<?> createEnergyDataSlot() {
-        return new LargeMachineEnergyDataSlot(() -> (ILargeMachineEnergyStorage) getExposedEnergyStorage(), storage -> clientEnergyStorage = (IMachineEnergyStorage) storage);
+        return new UUIDNetworkDataSlot(() -> node == null || !node.isValid() ? new UUID(0, 0) : node.getNetwork().getUuid(), uuid -> {
+            clientNetworkId = uuid;
+            ClientEnergyStorage storage = new ClientEnergyStorage();
+            clientEnergyStorage = storage;
+            storage.requestSnapshot();
+        });
     }
 
+    private final class ClientEnergyStorage implements IMachineEnergyStorage, ILargeMachineEnergyStorage {
+        private long lastSnapshotRequestNanos;
+        private void requestSnapshot() {
+            if (clientNetworkId.equals(new UUID(0, 0)) || level == null || !level.isClientSide) return;
+            long now = System.nanoTime();
+            if (now - lastSnapshotRequestNanos < 5_000_000_000L) return;
+            lastSnapshotRequestNanos = now;
+            CoreNetwork.sendToServer(new CapacitorBankRequestPacket(clientNetworkId));
+        }
+        private CapacitorBankManager.CapacitorSyncData data() {
+            CapacitorBankManager.CapacitorSyncData data = CapacitorBankManager.getData(clientNetworkId);
+            if (data == null) requestSnapshot();
+            return data;
+        }
+        @Override public long getLargeEnergyStored() { var data = data(); return data == null ? 0 : data.storedEnergy(); }
+        @Override public long getLargeMaxEnergyStored() { var data = data(); return data == null ? 0 : data.capacity(); }
+        @Override public int getEnergyStored() { return (int) Math.min(Integer.MAX_VALUE, getLargeEnergyStored()); }
+        @Override public int getMaxEnergyStored() { return (int) Math.min(Integer.MAX_VALUE, getLargeMaxEnergyStored()); }
+        @Override public void setEnergyStored(int energy) {}
+        @Override public int addEnergy(int energy) { return 0; }
+        @Override public int addEnergy(int energy, boolean simulate) { return 0; }
+        @Override public int takeEnergy(int energy) { return 0; }
+        @Override public int consumeEnergy(int energy, boolean simulate) { return 0; }
+        @Override public int getMaxEnergyUse() { return tier.getStorageCapacity(); }
+        @Override public IIOConfig getConfig() { return getIOConfig(); }
+        @Override public EnergyIOMode getIOMode() { return EnergyIOMode.Both; }
+        @Override public boolean canReceive() { return false; }
+        @Override public boolean canExtract() { return false; }
+        @Override public int receiveEnergy(int maxReceive, boolean simulate) { return 0; }
+        @Override public int extractEnergy(int maxExtract, boolean simulate) { return 0; }
+    }
     @Nullable
     @Override
     public AbstractContainerMenu createMenu(int pContainerId, Inventory pPlayerInventory, Player pPlayer) {
@@ -91,78 +129,55 @@ public class CapacitorBankBlockEntity extends PoweredMachineBlockEntity implemen
 
     @Override
     public @Nullable MachineEnergyStorage createExposedEnergyStorage() {
-        return new MultiEnergyStorageWrapper(getIOConfig(), EnergyIOMode.Both, () -> tier);
+        return new CapacitorBankEnergyStorage(getIOConfig(), EnergyIOMode.Both, () -> tier.getStorageCapacity(), () -> tier.getStorageCapacity(), () -> node == null || !node.isValid() ? null : node.getNetwork(), this::getBlockPos);
     }
 
-    @Override
-    public void serverTick() {
-        super.serverTick();
-        if (level.getGameTime() % AVERAGE_IO_OVER_X_TICKS == 0 && node.getWrapper().get().getLastResetTime() != level.getGameTime()) {
-            if (node.getGraph() != null) {
-                addedEnergy = 0;
-                removedEnergy = 0;
-                List<GraphObject<Mergeable.Dummy>> nodes = new ArrayList<>(node.getGraph().getObjects());
-                for (GraphObject<Mergeable.Dummy> object : nodes) {
-                    if (object instanceof MultiEnergyNode graphNode) {
-                        addedEnergy += graphNode.getWrapper().get().getAddedEnergy();
-                        removedEnergy += graphNode.getWrapper().get().getRemovedEnergy();
-                        graphNode.getWrapper().get().resetEnergyStats(level.getGameTime());
-                    }
-                }
+    @Override protected void pushEnergy() { /* Network tick owns distribution for the entire bank graph. */ }
 
-                //Sync it back to other capacitor bank in this graph, only one can do this calculation, because each node is reset at once
-                for (GraphObject<Mergeable.Dummy> object : nodes) {
-                    if (object instanceof MultiEnergyNode graphNode && level.getBlockEntity(graphNode.pos) instanceof CapacitorBankBlockEntity capacitorBank) {
-                        capacitorBank.addedEnergy = addedEnergy;
-                        capacitorBank.removedEnergy = removedEnergy;
-                    }
-                }
-            }
-        }
-
-        if (level.getGameTime() % 200 == hashCode() % 200 && node.getGraph() != null && List.copyOf(node.getGraph().getObjects()).indexOf(node) == 0) {
-            long cumulativeEnergy = 0;
-            for (GraphObject<Mergeable.Dummy> object : node.getGraph().getObjects()) {
-                if (object instanceof MultiEnergyNode otherNode) {
-                    cumulativeEnergy += otherNode.getInternal().get().getEnergyStored();
-                }
-            }
-
-            int energyPerNode = (int)(cumulativeEnergy / node.getGraph().getObjects().size());
-
-            for (GraphObject<Mergeable.Dummy> object : node.getGraph().getObjects()) {
-                if (object instanceof MultiEnergyNode otherNode) {
-                    ((MachineEnergyStorage)(otherNode.getInternal().get())).setEnergyStored(Math.min(energyPerNode, (int)Math.min(cumulativeEnergy, Integer.MAX_VALUE)));
-                    cumulativeEnergy-=energyPerNode;
-                }
-            }
-
-            int remainingEnergy = (int)cumulativeEnergy;
-            if (remainingEnergy <= 0) {
-                return;
-            }
-
-            for (GraphObject<Mergeable.Dummy> object : node.getGraph().getObjects()) {
-                if (object instanceof MultiEnergyNode otherNode) {
-                    int received = otherNode.getInternal().get().receiveEnergy(remainingEnergy, false);
-                    remainingEnergy-=received;
-                    if (remainingEnergy <= 0) {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
-    @Override
+@Override
     protected boolean isActive() {
         return true;
     }
 
-    @Override
+@Override
     public void saveAdditional(CompoundTag pTag) {
         super.saveAdditional(pTag);
         pTag.put(DISPLAY_MODES, saveDisplayModes());
+        if (pendingDropEnergy >= 0) {
+            long itemEnergy = pendingDropEnergy;
+            if (!pendingDropEnergyConsumed) {
+                if (level instanceof ServerLevel serverLevel) {
+                    CapacitorBankSavedData savedData = CapacitorBankSavedData.get(serverLevel);
+                    itemEnergy = savedData.hasDropEnergy(worldPosition) ? savedData.claimDropEnergy(worldPosition) : 0;
+                }
+                pendingDropEnergyConsumed = true;
+            } else {
+                itemEnergy = 0;
+            }
+            long storedForItem = Math.min(tier.getStorageCapacity(), itemEnergy);
+            long pendingForItem = Math.max(0, itemEnergy - storedForItem);
+            CompoundTag energyTag = new CompoundTag();
+            energyTag.putInt("EnergyStored", (int) storedForItem);
+            energyTag.putBoolean("NetworkEnergyPayload", true);
+            if (pendingForItem > 0) energyTag.putLong("PendingEnergy", pendingForItem);
+            pTag.put(MachineNBTKeys.ENERGY, energyTag);
+        } else {
+            // Keep the original legacy value as a crash-recovery source until SavedData has
+            // persisted the imported node marker. A saved network skips this copy on reload;
+            // if SavedData was not written before a crash, the block entity can re-import it.
+            CompoundTag energyTag = pTag.getCompound(MachineNBTKeys.ENERGY);
+            energyTag.putInt("EnergyStored", (int) Math.min(Integer.MAX_VALUE, legacyEnergy));
+            if (legacyPendingEnergy > 0) energyTag.putLong("PendingEnergy", legacyPendingEnergy);
+            else energyTag.remove("PendingEnergy");
+            if (legacyItemEnergyPayload) energyTag.putBoolean("NetworkEnergyPayload", true);
+            else energyTag.remove("NetworkEnergyPayload");
+            pTag.put(MachineNBTKeys.ENERGY, energyTag);
+        }
+    }
+
+    private static long saturatedAdd(long first, long second) {
+        if (second > 0 && first > Long.MAX_VALUE - second) return Long.MAX_VALUE;
+        return Math.max(0, first + second);
     }
 
     public CompoundTag saveDisplayModes() {
@@ -177,6 +192,10 @@ public class CapacitorBankBlockEntity extends PoweredMachineBlockEntity implemen
     @Override
     public void load(CompoundTag pTag) {
         super.load(pTag);
+        CapacitorBankItemEnergyNbt.LegacyEnergy legacy = CapacitorBankItemEnergyNbt.readLegacyEnergy(pTag);
+        legacyEnergy = legacy.storedEnergy();
+        legacyPendingEnergy = legacy.pendingEnergy();
+        legacyItemEnergyPayload = legacy.networkPayload();
         if (pTag.contains(DISPLAY_MODES, Tag.TAG_COMPOUND)) {
             loadDisplayModes(pTag.getCompound(DISPLAY_MODES));
         }
@@ -195,75 +214,170 @@ public class CapacitorBankBlockEntity extends PoweredMachineBlockEntity implemen
 
     @Override
     protected boolean shouldPushEnergyTo(Direction direction) {
-        if (node.getGraph() == null) {
-            return true;
+        if (node == null || !node.isValid()) return true;
+        if (level.getBlockEntity(worldPosition.relative(direction)) instanceof CapacitorBankBlockEntity bank
+                && bank.node != null && bank.node.isValid()) {
+            return bank.node.getNetwork() != node.getNetwork();
         }
-
-        if (level.getBlockEntity(worldPosition.relative(direction)) instanceof CapacitorBankBlockEntity capacitorBank) {
-            return capacitorBank.node.getGraph() != node.getGraph();
-        }
-
         return true;
     }
 
+    /** Prepare the energy payload before vanilla serializes this block entity into its dropped item. */
+    public void prepareDropEnergy() {
+        removeNode(true);
+    }
+
+    @Override
+    public InteractionResult onWrenched(@Nullable Player player, @Nullable Direction side) {
+        // The wrench path creates drops before it calls playerWillDestroy/removeBlock.
+        if (player != null && level instanceof ServerLevel && player.isSecondaryUseActive()) {
+            prepareDropEnergy();
+        }
+        return super.onWrenched(player, side);
+    }
+    /** Called only for actual block removal. Chunk unload merely detaches the live block entity. */
+    /** Removal without an item drop: keep all energy in the surviving network's stored/pending ledger. */
+    public void removeNode() {
+        removeNode(false);
+    }
+
+    private void removeNode(boolean carryEnergyInItem) {
+        if (!(level instanceof ServerLevel serverLevel) || node == null || !node.isValid()) return;
+        CapacitorBankSavedData savedData = CapacitorBankSavedData.get(serverLevel);
+        CapacitorBankNetwork network = node.getNetwork();
+        long removedEnergy = network.removeNode(node, carryEnergyInItem, savedData::registerNetwork);
+        savedData.nodeRemoved(node, network, serverLevel);
+        if (carryEnergyInItem) {
+            pendingDropEnergy = removedEnergy;
+            savedData.storeDropEnergy(worldPosition, removedEnergy);
+        } else {
+            pendingDropEnergy = -1;
+        }
+    }
+
+    /** Preserve the removed bank share for a replacement capacitor bank at the same position. */
+    public void removeNodeForReplacement() {
+        if (!(level instanceof ServerLevel serverLevel) || node == null || !node.isValid()) return;
+        CapacitorBankSavedData savedData = CapacitorBankSavedData.get(serverLevel);
+        CapacitorBankNetwork network = node.getNetwork();
+        long replacementShare = network.getEnergyShare(node);
+        network.removeNode(node, true, savedData::registerNetwork);
+        savedData.nodeRemoved(node, network, serverLevel);
+        savedData.storeReplacementEnergy(worldPosition, replacementShare);
+    }
     @Override
     public void setRemoved() {
-        if (node.getGraph() != null) {
-            node.getGraph().remove(node);
-        }
-
+        if (node != null) node.detach(this);
         super.setRemoved();
     }
 
     @Override
     public void onLoad() {
         super.onLoad();
-        if (node.getGraph() == null) {
-            Graph.integrate(node, List.of());
+        if (!(level instanceof ServerLevel serverLevel)) return;
+
+        CapacitorBankSavedData savedData = CapacitorBankSavedData.get(serverLevel);
+        CapacitorBankNode savedNode = savedData.claimNode(worldPosition);
+        boolean restoredNetworkNode = savedNode != null && savedNode.getTier() == (CapacitorTier) tier;
+        if (restoredNetworkNode) {
+            if (node != null && node.isValid()) node.getNetwork().remove(node);
+            node = savedNode;
+            node.attach(this);
+        } else if (savedNode != null) {
+            CapacitorBankNetwork oldNetwork = savedNode.getNetwork();
+            long replacementShare = oldNetwork.getEnergyShare(savedNode);
+            oldNetwork.removeNode(savedNode, true, savedData::registerNetwork);
+            savedData.nodeRemoved(savedNode, oldNetwork, serverLevel);
+            savedData.storeReplacementEnergy(worldPosition, replacementShare);
         }
 
-        for (Direction direction: Direction.values()) {
-            if (level.getBlockEntity(worldPosition.relative(direction)) instanceof CapacitorBankBlockEntity capacitor && capacitor.tier == tier) {
-                Graph.connect(node, capacitor.node);
+        if (restoredNetworkNode) {
+            applyNetworkRedstoneControl(node.getNetwork().getRedstoneControl());
+        } else {
+            // Preserve the old per-block redstone setting when migrating a legacy world.
+            node.getNetwork().setRedstoneControl(super.getRedstoneControl());
+        }
+
+        // The legacy value was captured in load(); clear the old per-block buffer so it cannot
+        // be reported or serialized alongside the authoritative network energy.
+        getEnergyStorage().setEnergyStored(0);
+        savedData.registerNetwork(node.getNetwork());
+        boolean replacingBank = savedData.hasReplacementEnergy(worldPosition);
+        long replacementEnergy = savedData.claimReplacementEnergy(worldPosition);
+        boolean hasDropEscrow = savedData.hasDropEnergy(worldPosition);
+        long dropEscrow = savedData.claimDropEnergy(worldPosition);
+        long legacyItemEnergy = saturatedAdd(legacyEnergy, legacyPendingEnergy);
+        if (replacingBank || hasDropEscrow) {
+            long escrowEnergy = saturatedAdd(replacementEnergy, dropEscrow);
+            if (legacyItemEnergyPayload) escrowEnergy = saturatedAdd(escrowEnergy, legacyItemEnergy);
+            node.importLegacyEnergyOnce(escrowEnergy);
+            // Retain the migrated amount in the block entity as a fallback copy. The persistent
+            // node's LegacyImported flag prevents a second import when SavedData is present.
+            legacyEnergy = Math.min(tier.getStorageCapacity(), escrowEnergy);
+            legacyPendingEnergy = Math.max(0, escrowEnergy - tier.getStorageCapacity());
+            legacyItemEnergyPayload = true;
+        } else {
+            node.importLegacyEnergyOnce(legacyItemEnergy);
+        }
+
+        // The established neighbouring graph absorbs this new node. Network.connect also enforces union-by-size.
+        for (Direction direction : Direction.values()) {
+            if (level.getBlockEntity(worldPosition.relative(direction)) instanceof CapacitorBankBlockEntity bank
+                    && bank.tier == tier && bank.node != null && bank.node.isValid()) {
+                bank.node.getNetwork().connect(bank.node, node, absorbed -> savedData.discardNetwork(absorbed, serverLevel));
             }
         }
     }
 
     @Override
-    public List<BlockPos> getConfigurables() {
-        return clientConfigurables;
+    public void setRedstoneControl(RedstoneControl control) {
+        if (node != null && node.isValid()) node.getNetwork().setRedstoneControl(control);
+        else super.setRedstoneControl(control);
     }
 
-    private void setPositions(List<BlockPos> list) {
-        clientConfigurables.clear(); clientConfigurables.addAll(list);
+    @Override
+    public RedstoneControl getRedstoneControl() {
+        return node != null && node.isValid() ? node.getNetwork().getRedstoneControl() : super.getRedstoneControl();
+    }
+
+    @Override
+    public boolean isRedstoneBlocked() {
+        return node != null && node.isValid() ? node.getNetwork().isRedstoneBlocked() : super.isRedstoneBlocked();
+    }
+
+    public boolean isLocallyRedstoneBlocked() { return super.isRedstoneBlocked(); }
+    void applyNetworkRedstoneControl(RedstoneControl control) { super.setRedstoneControl(control); }
+
+    public CapacitorBankNetwork getNetwork() { return node == null || !node.isValid() ? null : node.getNetwork(); }
+    @Override
+    public List<BlockPos> getConfigurables() {
+        if (level != null && level.isClientSide) {
+            CapacitorBankManager.CapacitorSyncData data = CapacitorBankManager.getData(clientNetworkId);
+            return data == null ? List.of(worldPosition) : data.nodes();
+        }
+        return getPositions();
     }
 
     private List<BlockPos> getPositions() {
-        if (node.getGraph() == null) {
-            return List.of();
-        }
+        return node == null || !node.isValid() ? List.of() : node.getNetwork().positions();
+    }
 
-        List<BlockPos> positions = new ArrayList<>();
-        for (GraphObject<Mergeable.Dummy> object : node.getGraph().getObjects()) {
-            if (object instanceof MultiEnergyNode otherNode) {
-                positions.add(otherNode.pos);
+    public record SidedEnergy(CapacitorBankNetwork.SidedPos sidedPos, IEnergyStorage storage) {}
+
+    public List<SidedEnergy> getValidPushTargets() {
+        if (!(level instanceof ServerLevel) || node == null || !node.isValid()) return List.of();
+        List<SidedEnergy> targets = new ArrayList<>();
+        for (Direction side : Direction.values()) {
+            if (!shouldPushEnergyTo(side)) continue;
+            Optional<IEnergyStorage> self = getCapability(net.minecraftforge.common.capabilities.ForgeCapabilities.ENERGY, side).resolve();
+            if (self.isEmpty() || !self.get().canExtract()) continue;
+            Optional<IEnergyStorage> neighbour = getNeighbouringCapability(net.minecraftforge.common.capabilities.ForgeCapabilities.ENERGY, side).resolve();
+            if (neighbour.isPresent() && neighbour.get() != self.get() && neighbour.get().canReceive()) {
+                targets.add(new SidedEnergy(new CapacitorBankNetwork.SidedPos(worldPosition, side), neighbour.get()));
             }
         }
-        return positions;
-    }
-
-    private class ConfigurablesDataSlot extends ListNetworkDataSlot<BlockPos, CompoundTag> {
-        ConfigurablesDataSlot() {
-            super(CapacitorBankBlockEntity.this::getPositions, CapacitorBankBlockEntity.this::setPositions, blockPos -> {
-                CompoundTag tag = new CompoundTag();
-                tag.putLong(MachineNBTKeys.BLOCK_POS, blockPos.asLong());
-                return tag;
-            }, compoundTag -> BlockPos.of(compoundTag.getLong(MachineNBTKeys.BLOCK_POS)), (blockPos, friendlyByteBuf) -> friendlyByteBuf.writeLong(blockPos.asLong()),
-                friendlyByteBuf -> BlockPos.of(friendlyByteBuf.readLong()));
-        }
-    }
-
-    public boolean onShiftRightClick(Direction direction, Player player) {
+        return targets;
+    }    public boolean onShiftRightClick(Direction direction, Player player) {
         if (direction.getAxis().getPlane() == Direction.Plane.VERTICAL) {
             return false;
         }
@@ -281,11 +395,19 @@ public class CapacitorBankBlockEntity extends PoweredMachineBlockEntity implemen
     }
 
     public long getAddedEnergy() {
-        return addedEnergy / AVERAGE_IO_OVER_X_TICKS;
+        if (level != null && level.isClientSide) {
+            CapacitorBankManager.CapacitorSyncData data = CapacitorBankManager.getData(clientNetworkId);
+            return data == null ? 0 : data.added();
+        }
+        return node == null || !node.isValid() ? 0 : node.getNetwork().getAddedEnergy() / AVERAGE_IO_OVER_X_TICKS;
     }
 
     public long getRemovedEnergy() {
-        return removedEnergy / AVERAGE_IO_OVER_X_TICKS;
+        if (level != null && level.isClientSide) {
+            CapacitorBankManager.CapacitorSyncData data = CapacitorBankManager.getData(clientNetworkId);
+            return data == null ? 0 : data.send();
+        }
+        return node == null || !node.isValid() ? 0 : node.getNetwork().getSendEnergy() / AVERAGE_IO_OVER_X_TICKS;
     }
 
     public DisplayMode getDisplayMode(Direction direction) {

@@ -48,6 +48,10 @@ sourceSets {
     core {
         compileClasspath += sourceSets.api.output
     }
+    test {
+        compileClasspath += sourceSets.core.output
+        runtimeClasspath += sourceSets.core.output
+    }
     main {
         compileClasspath += sourceSets.api.output
         compileClasspath += sourceSets.core.output
@@ -55,7 +59,6 @@ sourceSets {
         resources { srcDir 'src/generated/resources' }
     }
 }
-
 // Configure the API source set.
 configurations {
     apiImplementation.extendsFrom(implementation)
@@ -70,6 +73,22 @@ configurations {
 for (String set : subsets) {
     setupSourceSet(set)
 }
+
+// The integration harness exercises the actual machine network and SavedData classes.
+sourceSets.test.compileClasspath += sourceSets.api.output
+sourceSets.test.compileClasspath += sourceSets.machines.output
+sourceSets.test.runtimeClasspath += sourceSets.api.output
+sourceSets.test.runtimeClasspath += sourceSets.machines.output
+sourceSets.test.compileClasspath += sourceSets.conduits.output
+sourceSets.test.runtimeClasspath += sourceSets.conduits.output
+configurations.testImplementation.extendsFrom(configurations.conduitsImplementation)
+configurations.testCompileOnly.extendsFrom(configurations.conduitsCompileOnly)
+configurations.testRuntimeOnly.extendsFrom(configurations.conduitsRuntimeOnly)
+tasks.named('compileTestJava') { dependsOn tasks.named('compileConduitsJava') }
+configurations.testImplementation.extendsFrom(configurations.machinesImplementation)
+configurations.testCompileOnly.extendsFrom(configurations.machinesCompileOnly)
+configurations.testRuntimeOnly.extendsFrom(configurations.machinesRuntimeOnly)
+tasks.named('compileTestJava') { dependsOn tasks.named('compileMachinesJava') }
 
 minecraft {
     if (mappings_channel == "sugarcane") {
@@ -539,4 +558,28 @@ def setupExtraSourceSets(SourceSet base) {
     baseImplementation.extendsFrom(project.configurations.getByName("implementation"))
     baseCompileOnly.extendsFrom(project.configurations.getByName("compileOnly"))
     baseRuntimeOnly.extendsFrom(project.configurations.getByName("runtimeOnly"))
+}
+
+tasks.register('graphStressTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs deterministic graph merge/split stress tests, including networks larger than 4096 nodes.'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.enderio.core.common.graph.NetworkStressTest'
+}
+tasks.register('capacitorBankStressTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs capacitor-bank split, energy conservation, tier and >4096-node persistence stress tests.'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.enderio.machines.common.blockentity.capacitorbank.CapacitorBankNetworkStressTest'
+}
+
+
+tasks.register('conduitLargeNetworkStressTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs standard EnderIO conduit graph-load and energy-distribution stress tests.'
+    dependsOn tasks.named('testClasses')
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.enderio.conduits.common.conduit.type.energy.ConduitLargeNetworkStressTest'
 }

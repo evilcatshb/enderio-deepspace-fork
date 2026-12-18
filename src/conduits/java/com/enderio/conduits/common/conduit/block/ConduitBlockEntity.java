@@ -135,7 +135,7 @@ public class ConduitBlockEntity extends EnderBlockEntity {
             for (var entry: lazyNodes.entrySet()) {
                 ConduitGraphObject<?> node = entry.getValue();
                 for (Direction dir : Direction.values()) {
-                    tryConnectTo(dir, entry.getKey(), false, false, false).ifPresent(otherNode -> Graph.connect(node, otherNode));
+                    tryConnectTo(dir, entry.getKey(), false, false, false).ifPresent(otherNode -> ConduitSavedData.connectBySize(node, otherNode));
                 }
 
                 for (GraphObject<Mergeable.Dummy> object : node.getGraph().getObjects()) {
@@ -254,7 +254,14 @@ public class ConduitBlockEntity extends EnderBlockEntity {
             }
             if (level instanceof ServerLevel serverLevel) {
                 ConduitGraphObject<?> thisNode = Objects.requireNonNull(bundle.getNodeForTypeExact(type), "no node found in conduit");
-                Graph.integrate(thisNode, nodes);
+                // Integrate as a singleton, then merge neighbouring components from
+                // largest to smallest via connectBySize. GraphLib3 otherwise keeps
+                // whichever component belongs to its first argument and can repeatedly
+                // copy a large component when a new node joins several networks.
+                Graph.integrate(thisNode, List.of());
+                for (GraphObject<Mergeable.Dummy> neighbour : nodes) {
+                    ConduitSavedData.connectBySize(thisNode, neighbour);
+                }
 
                 for (GraphObject<Mergeable.Dummy> object : thisNode.getGraph().getObjects()) {
                     if (object instanceof ConduitGraphObject<?> node) {
@@ -301,7 +308,7 @@ public class ConduitBlockEntity extends EnderBlockEntity {
             }
 
             if (shouldMergeGraph) {
-                Graph.connect(bundle.getNodeFor(type), conduit.bundle.getNodeFor(type));
+                ConduitSavedData.connectBySize(bundle.getNodeFor(type), conduit.bundle.getNodeFor(type));
             }
 
             return Optional.of(conduit.bundle.getNodeFor(type));

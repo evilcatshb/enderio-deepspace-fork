@@ -3,6 +3,8 @@ package com.enderio.machines.common.io.energy;
 import com.enderio.api.io.IIOConfig;
 import com.enderio.api.io.energy.EnergyIOMode;
 import net.minecraftforge.energy.IEnergyStorage;
+import net.minecraft.core.Direction;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Machine energy storage extensions.
@@ -34,6 +36,9 @@ public interface IMachineEnergyStorage extends IEnergyStorage {
      * @apiNote Uncapped, if you are consuming energy, use {@link #consumeEnergy(int, boolean)} instead.
      */
     int takeEnergy(int energy);
+
+    /** Direction-aware variant used by network-backed storages for per-side accounting. */
+    default int takeEnergy(int energy, @Nullable Direction side) { return takeEnergy(energy); }
 
     /**
      * Consume energy from storage.

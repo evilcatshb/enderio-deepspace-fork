@@ -33,6 +33,8 @@ import org.jetbrains.annotations.Nullable;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -101,22 +103,13 @@ public class ConduitSavedData extends SavedData {
                         connections.add(new Pair<>(graphObjects.get(connectionTag.getInt("0")), graphObjects.get(connectionTag.getInt("1"))));
                     }
 
-                    // Create a graph for the first object, in case it is a single-node graph
+                    // Build the graph in one pass over the persisted edge list. The
+                    // former implementation filtered the complete edge list once per
+                    // node, making large-network loading O(V * E).
                     var firstGraphObject = graphObjects.get(0);
                     Graph.integrate(firstGraphObject, List.of());
-
-                    for (ConduitGraphObject<?> graphObject : graphObjects) {
-                        // Find neighbors
-                        var neighbors = connections
-                            .stream()
-                            .filter(pair -> (pair.getFirst() == graphObject || pair.getSecond() == graphObject))
-                            .map(pair -> pair.getFirst() == graphObject ? pair.getSecond() : pair.getFirst())
-                            .distinct()
-                            .toList();
-
-                        for (var neighbor : neighbors) {
-                            Graph.connect(graphObject, neighbor);
-                        }
+                    for (Pair<GraphObject<Mergeable.Dummy>, GraphObject<Mergeable.Dummy>> connection : connections) {
+                        connectBySize(connection.getFirst(), connection.getSecond());
                     }
 
                     // Store the resulting graph in our network map.
@@ -142,6 +135,24 @@ public class ConduitSavedData extends SavedData {
 
     private <T extends ConduitData<T>> ConduitGraphObject<T> createConduitGraphObject(Level level, BlockPos pos, ConduitType<T> conduitType) {
         return new ConduitGraphObject<>(pos, conduitType.createConduitData(level, pos));
+    }
+
+    /**
+     * GraphLib3 merges the graph belonging to the first argument into the graph
+     * belonging to the second argument's component only in one fixed direction:
+     * the first argument's graph survives. Always make the larger component the
+     * receiver so deserializing an adversarial edge ordering has union-by-size
+     * behaviour instead of repeatedly copying a large component into a singleton.
+     */
+    public static void connectBySize(GraphObject<Mergeable.Dummy> first, GraphObject<Mergeable.Dummy> second) {
+        Graph<Mergeable.Dummy> firstGraph = first.getGraph();
+        Graph<Mergeable.Dummy> secondGraph = second.getGraph();
+        if (firstGraph != null && secondGraph != null && firstGraph != secondGraph
+            && firstGraph.getObjects().size() < secondGraph.getObjects().size()) {
+            Graph.connect(second, first);
+        } else {
+            Graph.connect(first, second);
+        }
     }
 
     // Serialization
@@ -203,21 +214,16 @@ public class ConduitSavedData extends SavedData {
 
     private static CompoundTag serializeGraph(Graph<Mergeable.Dummy> graph) {
         List<GraphObject<Mergeable.Dummy>> graphObjects = new ArrayList<>(graph.getObjects());
-        List<Pair<GraphObject<Mergeable.Dummy>, GraphObject<Mergeable.Dummy>>> connections = new ArrayList<>();
+        Map<GraphObject<Mergeable.Dummy>, Integer> indices = new IdentityHashMap<>(graphObjects.size());
+        for (int i = 0; i < graphObjects.size(); i++) {
+            indices.put(graphObjects.get(i), i);
+        }
 
         CompoundTag graphTag = new CompoundTag();
-
         ListTag graphObjectsTag = new ListTag();
         ListTag graphConnectionsTag = new ListTag();
 
         for (GraphObject<Mergeable.Dummy> graphObject : graphObjects) {
-            for (GraphObject<Mergeable.Dummy> neighbour : graph.getNeighbours(graphObject)) {
-                Pair<GraphObject<Mergeable.Dummy>, GraphObject<Mergeable.Dummy>> connection = new Pair<>(graphObject, neighbour);
-                if (!containsConnection(connections, connection)) {
-                    connections.add(connection);
-                }
-            }
-
             if (graphObject instanceof ConduitGraphObject<?> conduitGraphObject) {
                 CompoundTag dataTag = new CompoundTag();
                 dataTag.putLong(ConduitNBTKeys.BLOCK_POS, conduitGraphObject.getPos().asLong());
@@ -228,18 +234,31 @@ public class ConduitSavedData extends SavedData {
             }
         }
 
-        for (Pair<GraphObject<Mergeable.Dummy>, GraphObject<Mergeable.Dummy>> connection : connections) {
-            CompoundTag connectionTag = new CompoundTag();
-
-            connectionTag.put("0", IntTag.valueOf(graphObjects.indexOf(connection.getFirst())));
-            connectionTag.put("1", IntTag.valueOf(graphObjects.indexOf(connection.getSecond())));
-
-            graphConnectionsTag.add(connectionTag);
+        // GraphLib3's neighbour view can expose an edge in its stored direction;
+        // do not assume the lower object index is the outgoing endpoint. Canonicalize
+        // endpoint indices and deduplicate with a hash set, preserving every legacy edge.
+        HashSet<Long> emittedEdges = new HashSet<>();
+        for (int firstIndex = 0; firstIndex < graphObjects.size(); firstIndex++) {
+            GraphObject<Mergeable.Dummy> graphObject = graphObjects.get(firstIndex);
+            for (GraphObject<Mergeable.Dummy> neighbour : graph.getNeighbours(graphObject)) {
+                Integer secondIndex = indices.get(neighbour);
+                if (secondIndex == null || firstIndex == secondIndex) {
+                    continue;
+                }
+                int low = Math.min(firstIndex, secondIndex);
+                int high = Math.max(firstIndex, secondIndex);
+                long edgeKey = ((long) low << 32) | (high & 0xffffffffL);
+                if (emittedEdges.add(edgeKey)) {
+                    CompoundTag connectionTag = new CompoundTag();
+                    connectionTag.putInt("0", low);
+                    connectionTag.putInt("1", high);
+                    graphConnectionsTag.add(connectionTag);
+                }
+            }
         }
 
         graphTag.put(KEY_GRAPH_OBJECTS, graphObjectsTag);
         graphTag.put(KEY_GRAPH_CONNECTIONS, graphConnectionsTag);
-
         return graphTag;
     }
 
@@ -280,10 +299,6 @@ public class ConduitSavedData extends SavedData {
         chunkMap.put(pos, node);
     }
 
-    private static boolean containsConnection(List<Pair<GraphObject<Mergeable.Dummy>, GraphObject<Mergeable.Dummy>>> connections,
-        Pair<GraphObject<Mergeable.Dummy>, GraphObject<Mergeable.Dummy>> connection) {
-        return connections.contains(connection) || connections.contains(connection.swap());
-    }
 
     @SubscribeEvent
     public static void onLevelTick(TickEvent.LevelTickEvent event) {

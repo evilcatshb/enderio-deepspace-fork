@@ -16,11 +16,14 @@ import net.minecraftforge.common.capabilities.Capability;
 import net.minecraftforge.common.capabilities.ForgeCapabilities;
 import net.minecraftforge.energy.IEnergyStorage;
 
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Optional;
 import java.util.function.Consumer;
 
 public class EnergyConduitTicker extends CapabilityAwareConduitTicker<EnergyConduitData, IEnergyStorage> {
+
+    // A fixed per-source bound keeps work linear in network size, even with many sinks.
+    private static final int MAX_INSERT_ATTEMPTS_PER_SOURCE = 16;
 
     public EnergyConduitTicker() {
     }
@@ -33,43 +36,50 @@ public class EnergyConduitTicker extends CapabilityAwareConduitTicker<EnergyCond
         ConduitGraph<EnergyConduitData> graph,
         ColoredRedstoneProvider coloredRedstoneProvider) {
 
+        // Resolve the network's insert endpoints once. The previous implementation
+        // repeated getBlockEntity/getCapability for every buffered conduit, producing
+        // O(buffered nodes * insert endpoints) capability lookups (often into GTCEu).
+        List<IEnergyStorage> bufferInserts = new ArrayList<>();
+        for (ConduitNode<EnergyConduitData> node : loadedNodes) {
+            for (Direction direction : Direction.values()) {
+                if (!node.getIOState(direction).map(ConduitGraphObject.IOState::isInsert).orElse(false)) {
+                    continue;
+                }
+                BlockPos targetPos = node.getPos().relative(direction);
+                if (!level.isLoaded(targetPos)) {
+                    continue;
+                }
+                BlockEntity blockEntity = level.getBlockEntity(targetPos);
+                if (blockEntity != null) {
+                    blockEntity.getCapability(ForgeCapabilities.ENERGY, direction.getOpposite())
+                        .resolve().ifPresent(bufferInserts::add);
+                }
+            }
+        }
+
         super.tickGraph(level, type, loadedNodes, graph, coloredRedstoneProvider);
 
         for (ConduitNode<EnergyConduitData> node : loadedNodes) {
-            EnergyConduitData energyConduitData = node.getConduitData();
-            IEnergyStorage energy = energyConduitData.getSelfCap()
-                .resolve()
-                .orElseThrow();
+            EnergyConduitData data = node.getConduitData();
+            IEnergyStorage energy = data.getSelfCap().resolve().orElseThrow();
             if (energy.getEnergyStored() == 0) {
-                energyConduitData.setCapacity(500);
+                data.setCapacity(500);
                 continue;
             }
 
             int previousStored = energy.getEnergyStored();
-            for (ConduitNode<?> otherNode : loadedNodes) {
-                for (Direction dir: Direction.values()) {
-                    if (otherNode.getIOState(dir).map(ConduitGraphObject.IOState::isInsert).orElse(false)) {
-                        BlockEntity be = level.getBlockEntity(otherNode.getPos().relative(dir));
-                        if (be == null) {
-                            continue;
-                        }
-                        Optional<IEnergyStorage> capability = be.getCapability(ForgeCapabilities.ENERGY, dir.getOpposite()).resolve();
-                        if (capability.isPresent()) {
-                            IEnergyStorage insert = capability.get();
-                            extractEnergy(energy, List.of(insert), 0, i -> {});
-                        }
-                    }
-                }
+            if (!bufferInserts.isEmpty()) {
+                extractEnergy(energy, bufferInserts, data.getSelfRotatingIndex(), data::setSelfRotatingIndex);
             }
 
             if (energy.getEnergyStored() == 0) {
                 if (previousStored == energy.getMaxEnergyStored()) {
-                    energyConduitData.setCapacity(Math.min(1_000_000_000, 2 * energyConduitData.getCapacity()));
-                } else if (previousStored < energyConduitData.getCapacity() / 2) {
-                    energyConduitData.setCapacity(Math.max(500, energyConduitData.getCapacity() / 2));
+                    data.setCapacity((int) Math.min(1_000_000_000L, 2L * data.getCapacity()));
+                } else if (previousStored < data.getCapacity() / 2) {
+                    data.setCapacity(Math.max(500, data.getCapacity() / 2));
                 }
-            } else if (energy.getEnergyStored() > 0) {
-                energyConduitData.setCapacity(Math.max(500, energy.getEnergyStored()));
+            } else {
+                data.setCapacity(Math.max(500, energy.getEnergyStored()));
             }
         }
     }
@@ -83,42 +93,66 @@ public class EnergyConduitTicker extends CapabilityAwareConduitTicker<EnergyCond
         ConduitGraph<EnergyConduitData> graph,
         ColoredRedstoneProvider coloredRedstoneProvider) {
 
-        for (CapabilityConnection extract : extracts) {
-            IEnergyStorage extractHandler = extract.capability;
-
-            EnergyConduitData.EnergySidedData sidedExtractData = extract.data.castTo(EnergyConduitData.class).compute(extract.direction);
-            extractEnergy(extractHandler, inserts.stream().map(
-                con -> con.capability).toList(),
-                sidedExtractData.rotatingIndex, i -> sidedExtractData.rotatingIndex = i);
-        }
-    }
-
-    private void extractEnergy(IEnergyStorage extractHandler, List<IEnergyStorage> inserts, int startingIndex, Consumer<Integer> rotationIndexSetter) {
-
-        int availableForExtraction = extractHandler.extractEnergy(Integer.MAX_VALUE, true);
-        if (availableForExtraction <= 0) {
+        if (inserts.isEmpty()) {
             return;
         }
 
-        if (inserts.size() <= startingIndex) {
-            startingIndex = 0;
-            rotationIndexSetter.accept(0);
+        // Resolve the handler references into one reusable per-tick list rather than
+        // allocating a mapped list for every source conduit.
+        List<IEnergyStorage> insertHandlers = new ArrayList<>(inserts.size());
+        for (CapabilityConnection insert : inserts) {
+            insertHandlers.add(insert.capability);
         }
 
-        for (int j = startingIndex; j < startingIndex + inserts.size(); j++) {
-            int insertIndex = j % inserts.size();
-            IEnergyStorage insert = inserts.get(insertIndex);
+        // Each source gets a bounded, rotating slice of sinks per tick. This prevents
+        // the old extract-by-every-insert nested loop from growing quadratically.
+        for (CapabilityConnection extract : extracts) {
+            EnergyConduitData.EnergySidedData sided = extract.data.castTo(EnergyConduitData.class).compute(extract.direction);
+            extractEnergy(extract.capability, insertHandlers, sided.rotatingIndex, next -> sided.rotatingIndex = next);
+        }
+    }
 
-            int inserted = insert.receiveEnergy(availableForExtraction, false);
-            extractHandler.extractEnergy(inserted, false);
+    /**
+     * Binary compatibility hook required by KubeJS-EnderIO 0.6.0.
+     *
+     * Keep this exact private method name and descriptor: its Mixin redirects ordinal 0
+     * of IEnergyStorage.extractEnergy(IZ)I inside this method to enforce custom FE/t.
+     * The first simulated extraction must therefore remain in this method.
+     */
+    private void extractEnergy(
+        IEnergyStorage source,
+        List<IEnergyStorage> sinks,
+        int startingIndex,
+        Consumer<Integer> cursorCallback
+    ) {
+        if (sinks.isEmpty()) {
+            return;
+        }
 
-            if (inserted == availableForExtraction) {
-                rotationIndexSetter.accept(startingIndex + (insertIndex) + 1);
-                return;
+        int start = Math.floorMod(startingIndex, sinks.size());
+        int available = source.extractEnergy(Integer.MAX_VALUE, true);
+        if (available <= 0) {
+            return;
+        }
+
+        int attempts = Math.min(MAX_INSERT_ATTEMPTS_PER_SOURCE, sinks.size());
+        for (int offset = 0; offset < attempts && available > 0; offset++) {
+            int index = (start + offset) % sinks.size();
+            IEnergyStorage sink = sinks.get(index);
+            int accepted = sink.receiveEnergy(available, false);
+            if (accepted > 0) {
+                source.extractEnergy(accepted, false);
+                available -= accepted;
             }
-
-            availableForExtraction -= inserted;
+            cursorCallback.accept((index + 1) % sinks.size());
         }
+    }
+
+    /** Test adapter for the same runtime transfer implementation and scheduling bound. */
+    static int transferEnergyBounded(IEnergyStorage source, List<IEnergyStorage> sinks, int startingIndex) {
+        final int[] next = { sinks.isEmpty() ? 0 : Math.floorMod(startingIndex, sinks.size()) };
+        new EnergyConduitTicker().extractEnergy(source, sinks, startingIndex, value -> next[0] = value);
+        return next[0];
     }
 
     /**

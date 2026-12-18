@@ -21,6 +21,7 @@ public class EnergyConduitData implements ConduitData<EnergyConduitData> {
 
     private int capacity = 500;
     private int stored = 0;
+    private int selfRotatingIndex = 0;
 
     private LazyOptional<IEnergyStorage> selfCap = LazyOptional.of( () -> new EnergyConduitData.ConduitEnergyStorage(this));
 
@@ -36,6 +37,7 @@ public class EnergyConduitData implements ConduitData<EnergyConduitData> {
         }
         tag.putInt(CoreNBTKeys.ENERGY_MAX_STORED, capacity);
         tag.putInt(CoreNBTKeys.ENERGY_STORED, stored);
+        tag.putInt("SelfRotatingIndex", selfRotatingIndex);
         return tag;
     }
 
@@ -53,6 +55,7 @@ public class EnergyConduitData implements ConduitData<EnergyConduitData> {
         if (nbt.contains(CoreNBTKeys.ENERGY_STORED)) {
             stored = nbt.getInt(CoreNBTKeys.ENERGY_STORED);
         }
+        selfRotatingIndex = Math.max(0, nbt.getInt("SelfRotatingIndex"));
     }
 
 
@@ -62,6 +65,14 @@ public class EnergyConduitData implements ConduitData<EnergyConduitData> {
 
     public void setCapacity(int capacity) {
         this.capacity = capacity;
+    }
+
+    public int getSelfRotatingIndex() {
+        return selfRotatingIndex;
+    }
+
+    public void setSelfRotatingIndex(int selfRotatingIndex) {
+        this.selfRotatingIndex = Math.max(0, selfRotatingIndex);
     }
 
     public int getStored() {

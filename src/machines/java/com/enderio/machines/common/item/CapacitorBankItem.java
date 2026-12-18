@@ -3,10 +3,14 @@ package com.enderio.machines.common.item;
 import com.enderio.core.CoreNBTKeys;
 import com.enderio.machines.common.block.CapacitorBankBlock;
 import net.minecraft.core.Direction;
+import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraftforge.common.capabilities.Capability;
 import net.minecraftforge.common.capabilities.ForgeCapabilities;
 import net.minecraftforge.common.capabilities.ICapabilityProvider;
@@ -23,6 +27,24 @@ public class CapacitorBankItem extends BlockItem {
         super(pBlock, pProperties);
     }
 
+    public static void setEnergyTag(CompoundTag itemRoot, int storedEnergy, long pendingEnergy) { CapacitorBankItemEnergyNbt.setEnergyTag(itemRoot, storedEnergy, pendingEnergy); }
+
+    public static long getPendingEnergy(CompoundTag itemRoot) { return CapacitorBankItemEnergyNbt.getPendingEnergy(itemRoot); }
+    @Override
+    protected boolean updateCustomBlockEntityTag(BlockPos pos, Level level, @Nullable Player player, ItemStack stack, BlockState state) {
+        // Early 1.20.1 items could contain Energy at the item root because the old setter
+        // wrote to the wrong compound. Normalize that legacy input before BlockItem loads it.
+        CompoundTag itemRoot = stack.getTag();
+        if (itemRoot != null && itemRoot.contains(CoreNBTKeys.ENERGY, Tag.TAG_COMPOUND)) {
+            CompoundTag blockEntityTag = itemRoot.getCompound(BLOCK_ENTITY_TAG);
+            if (!blockEntityTag.contains(CoreNBTKeys.ENERGY, Tag.TAG_COMPOUND)) {
+                blockEntityTag.put(CoreNBTKeys.ENERGY, itemRoot.getCompound(CoreNBTKeys.ENERGY).copy());
+                itemRoot.put(BLOCK_ENTITY_TAG, blockEntityTag);
+            }
+            itemRoot.remove(CoreNBTKeys.ENERGY);
+        }
+        return super.updateCustomBlockEntityTag(pos, level, player, stack, state);
+    }
     @Override
     public @Nullable ICapabilityProvider initCapabilities(ItemStack stack, @Nullable CompoundTag nbt) {
         return new BlockEntityEnergyStorage(stack, ((CapacitorBankBlock)getBlock()).getTier().getStorageCapacity());
@@ -64,8 +86,7 @@ public class CapacitorBankItem extends BlockItem {
         @Override
         public int getEnergyStored() {
             return Optional.ofNullable(container.getTag())
-                .filter(nbt -> nbt.contains(BLOCK_ENTITY_TAG, Tag.TAG_COMPOUND))
-                .map(nbt -> nbt.getCompound(BLOCK_ENTITY_TAG))
+                .map(root -> root.contains(BLOCK_ENTITY_TAG, Tag.TAG_COMPOUND) ? root.getCompound(BLOCK_ENTITY_TAG) : root)
                 .filter(nbt -> nbt.contains(CoreNBTKeys.ENERGY, Tag.TAG_COMPOUND))
                 .map(nbt -> nbt.getCompound(CoreNBTKeys.ENERGY))
                 .filter(nbt -> nbt.contains(CoreNBTKeys.ENERGY_STORED, Tag.TAG_INT))
@@ -82,14 +103,19 @@ public class CapacitorBankItem extends BlockItem {
                 blockEntityTag = new CompoundTag();
                 nbt.put(BLOCK_ENTITY_TAG, blockEntityTag);
             }
+            if (!blockEntityTag.contains(CoreNBTKeys.ENERGY, Tag.TAG_COMPOUND) && nbt.contains(CoreNBTKeys.ENERGY, Tag.TAG_COMPOUND)) {
+                blockEntityTag.put(CoreNBTKeys.ENERGY, nbt.getCompound(CoreNBTKeys.ENERGY).copy());
+                nbt.remove(CoreNBTKeys.ENERGY);
+            }
             CompoundTag energyTag = null;
             if (blockEntityTag.contains(CoreNBTKeys.ENERGY, Tag.TAG_COMPOUND)) {
                 energyTag = blockEntityTag.getCompound(CoreNBTKeys.ENERGY);
             } else {
                 energyTag = new CompoundTag();
-                nbt.put(CoreNBTKeys.ENERGY, energyTag);
+                blockEntityTag.put(CoreNBTKeys.ENERGY, energyTag);
             }
             energyTag.putInt(CoreNBTKeys.ENERGY_STORED, stored);
+            energyTag.putBoolean("NetworkEnergyPayload", true);
         }
 
         @Override
